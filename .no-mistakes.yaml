@@ -1,3 +1,27 @@
-# 本仓库无 PR 级 CI：唯一 workflow（publish.yml）只在 main push 触发。
-# 声明 no_ci 后验证管道将零检查仓库判为绿，不再空等 CI 判定。
-no_ci: true
+# no-mistakes 门禁配置（仓库级）。commands / test.instructions /
+# document.instructions / no_ci 只从默认分支（origin/main）读取，合进 main 才生效。
+
+commands:
+  # 隔离运行的工作树只有被跟踪文件，node_modules 要自己装。
+  prepare: "npm ci"
+  lint: "npx biome check . && npm run typecheck"
+  format: "npm run format"
+  test: "npm test"
+
+test:
+  instructions: |
+    单元测试：`npm test` 按 vitest.config.ts 的 include 执行 packages/*/test/**/*.test.ts 与 personal/*/test/**/*.test.ts，覆盖 packages/ 下各产品包的逻辑测试及 personal/ 条目的测试。
+
+    扩展入口由 pi 加载，单元测试覆盖不到加载行为；仓库已有的验证手段见 docs/troubleshooting.md「扩展本地测试」与 docs/deployment.md「本地测试」：`pi --no-extensions -e packages/<pkg>/extensions/<file>.ts --no-session` 隔离加载单个扩展，`pi --no-extensions -e . --no-session` 按根 package.json 的 pi manifest 全量加载 personal 扩展；E2E 流程用 extension-e2e-test 技能（基于 herdr）。
+
+    机械检查：`npx biome check .` 检查代码风格与静态问题，`npm run typecheck`（tsc --noEmit）做类型检查；两者都不替代 pi 加载验证。
+
+document:
+  instructions: |
+    README.md：仓库概览——packages/、personal/、archive/ 三层目录说明，产品包清单与安装方式，项目结构与术语表的入口指针。
+
+    AGENTS.md：项目级协作约定——目录分层规则、feature 分支 + PR 的 Git 工作流、agent skills 索引与权威文档指针；packages/AGENTS.md 定义产品包结构与扩展开发约定。
+
+    docs/agents/：agent 工作约定——domain.md 说明领域文档（GLOSSARY.md、GLOSSARY-MAP.md、docs/adr/）的读取与使用方式，issue-tracker.md 说明用 gh CLI 管理 GitHub issue/PR 的流程；docs/troubleshooting.md 与 docs/deployment.md 记录本地加载与测试手段。
+
+    packages/<name>/：可发布的产品包，包名为 @cnife/pi-<name>，含 package.json、README.md 与 extensions/ 入口；结构约定见 packages/AGENTS.md，包清单见 README.md。
