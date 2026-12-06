@@ -8,6 +8,9 @@ commands:
   format: "npm run format"
   test: "npm test"
 
+ignore_patterns:
+  - "package-lock.json"
+
 test:
   instructions: |
     单元测试：`npm test` 按 vitest.config.ts 的 include 执行 packages/*/test/**/*.test.ts 与 personal/*/test/**/*.test.ts，覆盖 packages/ 下各产品包的逻辑测试及 personal/ 条目的测试。
@@ -25,3 +28,6 @@ document:
     docs/agents/：agent 工作约定——domain.md 说明领域文档（GLOSSARY.md、GLOSSARY-MAP.md、docs/adr/）的读取与使用方式，issue-tracker.md 说明用 gh CLI 管理 GitHub issue/PR 的流程；docs/troubleshooting.md 与 docs/deployment.md 记录本地加载与测试手段。
 
     packages/<name>/：可发布的产品包，包名为 @cnife/pi-<name>，含 package.json、README.md 与 extensions/ 入口；结构约定见 packages/AGENTS.md，包清单见 README.md。
+
+review:
+  max_fix_rounds: 2
