@@ -1,0 +1,1203 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+STATE_KIND = "pi-extensions-verify-state"
+STATE_VERSION = 3
+ISOLATED_NMEM_API_URL = "http://127.0.0.1:9"
+OWNED_WORK_DIRS = ("agent", "sessions", "fixtures", "home")
+OWNED_WORK_FILES = ("state.json", "tmux.sock")
+MAX_UNIX_SOCKET_BYTES = 100
+ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
+SESSION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+BOOT_ERROR_PATTERNS = (
+    "Failed to load extension",
+    "Cannot find module",
+    "SyntaxError:",
+    "ReferenceError:",
+    "TypeError:",
+)
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fail(message: str, code: int = 1) -> None:
+    print(f"ERROR: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def default_repo_root() -> Path:
+    return Path(__file__).resolve().parents[4]
+
+
+def is_same_or_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def validate_safe_work_dir(work_dir: Path, repo_root: Path, evidence_dir: Path) -> None:
+    resolved_work = work_dir.resolve()
+    resolved_home = Path.home().resolve()
+    resolved_repo = repo_root.resolve()
+    resolved_evidence = evidence_dir.resolve()
+    resolved_tmp = Path(tempfile.gettempdir()).resolve()
+    pi_home = (resolved_home / ".pi").resolve()
+
+    forbidden = {
+        Path("/").resolve(),
+        resolved_home,
+        resolved_tmp,
+        resolved_repo,
+        pi_home,
+        (pi_home / "agent").resolve(),
+    }
+    if resolved_work in forbidden:
+        fail(f"refusing unsafe work_dir: {resolved_work}")
+    if is_same_or_within(resolved_repo, resolved_work):
+        fail(f"work_dir {resolved_work} must not contain repo_root {resolved_repo}")
+    if is_same_or_within(resolved_work, resolved_repo):
+        fail(f"work_dir {resolved_work} must not be inside repo_root {resolved_repo}")
+    if is_same_or_within(resolved_evidence, resolved_work):
+        fail(
+            f"evidence_dir {resolved_evidence} must be outside work_dir {resolved_work} so cleanup preserves evidence"
+        )
+    if is_same_or_within(resolved_work, resolved_evidence):
+        fail(
+            f"work_dir {resolved_work} must not be inside evidence_dir {resolved_evidence}"
+        )
+    if is_same_or_within(resolved_work, pi_home):
+        fail(f"work_dir {resolved_work} must not be inside {pi_home}")
+
+
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".state.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def write_json_exclusive(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        fail(f"state file already exists (concurrent init or active work_dir): {path}")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+
+
+def load_state(state_path: Path) -> dict[str, Any]:
+    resolved = state_path.resolve()
+    if not resolved.is_file():
+        fail(f"state file not found: {resolved}")
+    try:
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        fail(f"failed to read state file {resolved}: {exc}")
+    if not isinstance(data, dict) or data.get("kind") != STATE_KIND:
+        fail(f"invalid state file (unexpected kind): {resolved}")
+    return data
+
+
+def run_cmd(
+    argv: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    capture: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        text=True,
+        capture_output=capture,
+        check=False,
+    )
+
+
+def tmux_cmd(socket_path: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return run_cmd(["tmux", "-S", socket_path, *args])
+
+
+def tmux_server_running(socket_path: str) -> bool:
+    if not Path(socket_path).exists():
+        return False
+    return tmux_cmd(socket_path, "list-sessions").returncode == 0
+
+
+def read_tmux_env(socket_path: str, key: str) -> str | None:
+    proc = tmux_cmd(socket_path, "show-environment", "-g", key)
+    if proc.returncode != 0:
+        return None
+    line = proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else ""
+    prefix = f"{key}="
+    if not line.startswith(prefix):
+        return None
+    return line[len(prefix) :]
+
+
+def verify_tmux_ownership(
+    socket_path: str, run_id: str, work_dir: Path
+) -> tuple[bool, str]:
+    owner_run = read_tmux_env(socket_path, "PI_VERIFY_RUN_ID")
+    owner_work = read_tmux_env(socket_path, "PI_VERIFY_WORK_DIR")
+    if owner_run != run_id or owner_work != str(work_dir):
+        return (
+            False,
+            f"socket {socket_path} owner mismatch (expected run_id={run_id} work_dir={work_dir}, got run_id={owner_run!r} work_dir={owner_work!r})",
+        )
+    return True, f"owner run_id={owner_run} socket={socket_path}"
+
+
+def capture_pane(socket_path: str, session_name: str) -> str:
+    proc = tmux_cmd(socket_path, "capture-pane", "-p", "-t", session_name)
+    if proc.returncode != 0:
+        fail(f"tmux capture-pane failed for {session_name}: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def session_exists(socket_path: str, session_name: str) -> bool:
+    if not Path(socket_path).exists():
+        return False
+    return tmux_cmd(socket_path, "has-session", "-t", session_name).returncode == 0
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def read_proc_env(pid: int) -> dict[str, str] | None:
+    env_path = Path(f"/proc/{pid}/environ")
+    try:
+        raw = env_path.read_bytes()
+    except OSError:
+        return None
+    result: dict[str, str] = {}
+    for entry in raw.split(b"\x00"):
+        if b"=" not in entry:
+            continue
+        k, v = entry.split(b"=", 1)
+        result[k.decode("utf-8", errors="replace")] = v.decode(
+            "utf-8", errors="replace"
+        )
+    return result
+
+
+def classify_live_pid(pid: int, expected_agent_dir: Path) -> str:
+    if not pid_alive(pid):
+        return "exited"
+    proc_env = read_proc_env(pid)
+    if proc_env is None:
+        return "unknown"
+    raw_agent = proc_env.get("PI_CODING_AGENT_DIR")
+    if raw_agent is None:
+        return "unknown"
+    if Path(raw_agent).resolve() == expected_agent_dir.resolve():
+        return "owned"
+    return "reused_other"
+
+
+def unexpected_work_entries(work_dir: Path) -> list[str]:
+    if not work_dir.exists():
+        return []
+    allowed = {*OWNED_WORK_DIRS, *OWNED_WORK_FILES}
+    return sorted(p.name for p in work_dir.iterdir() if p.name not in allowed)
+
+
+def seed_skills(fixtures_dir: Path) -> Path:
+    skills_root = fixtures_dir / "skills"
+    alpha_dir = skills_root / "alpha-skill"
+    beta_dir = skills_root / "beta-skill"
+    alpha_dir.mkdir(parents=True, exist_ok=True)
+    beta_dir.mkdir(parents=True, exist_ok=True)
+    (alpha_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: alpha-skill\n"
+        "description: Seeded alpha skill for verify-pi-extensions\n"
+        "---\n\n"
+        "# Alpha Skill\n",
+        encoding="utf-8",
+    )
+    (beta_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: beta-skill\n"
+        "description: Seeded beta skill for verify-pi-extensions\n"
+        "---\n\n"
+        "# Beta Skill\n",
+        encoding="utf-8",
+    )
+    return skills_root
+
+
+def seed_session(fixtures_dir: Path, repo_root: Path) -> Path:
+    session_file = fixtures_dir / "seeded-session.jsonl"
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    entries = [
+        {
+            "type": "session",
+            "version": 3,
+            "id": "verify-seed-001",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "cwd": str(repo_root),
+        },
+        {
+            "type": "message",
+            "id": "m1",
+            "parentId": None,
+            "timestamp": "2026-01-01T00:00:01.000Z",
+            "message": {
+                "role": "user",
+                "content": "Check main.ts",
+                "timestamp": 1767225601000,
+            },
+        },
+        {
+            "type": "message",
+            "id": "m2",
+            "parentId": "m1",
+            "timestamp": "2026-01-01T00:00:02.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Reading main.ts."},
+                    {
+                        "type": "toolCall",
+                        "id": "tc-1",
+                        "name": "read",
+                        "arguments": {"path": "/src/main.ts"},
+                    },
+                ],
+                "api": "anthropic-messages",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "usage": {
+                    "input": 10,
+                    "output": 20,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 30,
+                    "cost": {
+                        "input": 0,
+                        "output": 0,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                        "total": 0,
+                    },
+                },
+                "stopReason": "toolUse",
+                "timestamp": 1767225602000,
+            },
+        },
+        {
+            "type": "message",
+            "id": "m3",
+            "parentId": "m2",
+            "timestamp": "2026-01-01T00:00:03.000Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "tc-1",
+                "toolName": "read",
+                "content": [
+                    {"type": "text", "text": "export function main() { return 42; }"}
+                ],
+                "isError": False,
+                "timestamp": 1767225603000,
+            },
+        },
+        {
+            "type": "message",
+            "id": "m4",
+            "parentId": "m3",
+            "timestamp": "2026-01-01T00:00:04.000Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done checking."}],
+                "api": "anthropic-messages",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "usage": {
+                    "input": 10,
+                    "output": 10,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 20,
+                    "cost": {
+                        "input": 0,
+                        "output": 0,
+                        "cacheRead": 0,
+                        "cacheWrite": 0,
+                        "total": 0,
+                    },
+                },
+                "stopReason": "stop",
+                "timestamp": 1767225604000,
+            },
+        },
+    ]
+    lines = [json.dumps(item, ensure_ascii=False) for item in entries]
+    session_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return session_file
+
+
+def remove_owned_work_children(work_dir: Path) -> None:
+    for subdir in OWNED_WORK_DIRS:
+        target = work_dir / subdir
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+    sock_file = work_dir / "tmux.sock"
+    if sock_file.exists() or sock_file.is_symlink():
+        sock_file.unlink()
+    state_file = work_dir / "state.json"
+    if state_file.exists():
+        state_file.unlink()
+
+
+def assert_previous_run_stopped(old_state: dict[str, Any]) -> None:
+    old_socket = str(old_state.get("tmux_socket", ""))
+    if old_socket and tmux_server_running(old_socket):
+        fail(
+            f"refusing --force while previous run tmux server is still active: {old_socket}"
+        )
+    old_agent = old_state.get("agent_dir")
+    old_agent_path = Path(old_agent).resolve() if isinstance(old_agent, str) else None
+    active_pids: list[str] = []
+    for name, meta in old_state.get("sessions", {}).items():
+        if not isinstance(meta, dict) or not isinstance(meta.get("pane_pid"), int):
+            continue
+        pid = meta["pane_pid"]
+        if old_agent_path is None:
+            if pid_alive(pid):
+                active_pids.append(f"{name}:{pid}(unknown)")
+            continue
+        status = classify_live_pid(pid, old_agent_path)
+        if status in ("owned", "unknown"):
+            active_pids.append(f"{name}:{pid}({status})")
+    if active_pids:
+        fail(
+            f"refusing --force while previous run processes remain active or unverifiable: {active_pids}"
+        )
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    if not ID_PATTERN.match(args.run_id):
+        fail(f"invalid --run-id: {args.run_id}")
+
+    repo_root = (
+        Path(args.repo_root).resolve() if args.repo_root else default_repo_root()
+    )
+    if not (repo_root / "package.json").is_file():
+        fail(f"package.json not found in repo_root: {repo_root}")
+
+    work_dir = Path(args.work_dir).resolve()
+    evidence_dir = Path(args.evidence_dir).resolve()
+    validate_safe_work_dir(work_dir, repo_root, evidence_dir)
+
+    tmux_socket_path = work_dir / "tmux.sock"
+    if len(str(tmux_socket_path).encode("utf-8")) > MAX_UNIX_SOCKET_BYTES:
+        fail(
+            f"work_dir path too long for Unix domain socket ({len(str(tmux_socket_path).encode('utf-8'))} > {MAX_UNIX_SOCKET_BYTES} bytes): {tmux_socket_path}"
+        )
+
+    state_path = work_dir / "state.json"
+    if work_dir.exists():
+        if not work_dir.is_dir():
+            fail(f"work_dir exists and is not a directory: {work_dir}")
+        existing_entries = list(work_dir.iterdir())
+        if existing_entries:
+            if not args.force:
+                fail(
+                    f"work_dir is not empty: {work_dir} (use a fresh work_dir or pass --force on a stopped verify-pi work_dir)"
+                )
+            old_state = load_state(state_path)
+            unexpected = unexpected_work_entries(work_dir)
+            if unexpected:
+                fail(
+                    f"refusing --force on work_dir containing non-verify-pi entries: {unexpected}"
+                )
+            assert_previous_run_stopped(old_state)
+            remove_owned_work_children(work_dir)
+    else:
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+    agent_dir = work_dir / "agent"
+    sessions_dir = work_dir / "sessions"
+    home_dir = work_dir / "home"
+    fixtures_dir = work_dir / "fixtures"
+
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    home_dir.mkdir(parents=True, exist_ok=True)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    seed_skills_dir = str(seed_skills(fixtures_dir)) if args.seed_skills else None
+    seed_session_file = (
+        str(seed_session(fixtures_dir, repo_root)) if args.seed_session else None
+    )
+
+    state: dict[str, Any] = {
+        "kind": STATE_KIND,
+        "version": STATE_VERSION,
+        "run_id": args.run_id,
+        "created_at": utc_now(),
+        "repo_root": str(repo_root),
+        "work_dir": str(work_dir),
+        "agent_dir": str(agent_dir),
+        "sessions_dir": str(sessions_dir),
+        "home_dir": str(home_dir),
+        "nmem_api_url": ISOLATED_NMEM_API_URL,
+        "evidence_dir": str(evidence_dir),
+        "tmux_socket": str(tmux_socket_path),
+        "seed_skills_dir": seed_skills_dir,
+        "seed_session_file": seed_session_file,
+        "sessions": {},
+    }
+    write_json_exclusive(state_path, state)
+    print(
+        json.dumps(
+            {"state_file": str(state_path), **state}, indent=2, ensure_ascii=False
+        )
+    )
+
+
+def cmd_gate(args: argparse.Namespace) -> None:
+    repo_root = (
+        Path(args.repo_root).resolve() if args.repo_root else default_repo_root()
+    )
+    if not (repo_root / "package.json").is_file():
+        fail(f"package.json not found in repo_root: {repo_root}")
+
+    commands = [
+        ["npm", "run", "check"],
+        ["node", str(repo_root / "scripts" / "check-package-files.mjs")],
+    ]
+    log_lines: list[str] = [
+        f"timestamp={utc_now()}",
+        f"repo_root={repo_root}",
+    ]
+    exit_code = 0
+
+    for argv in commands:
+        log_lines.append(f"\n$ {' '.join(argv)}")
+        proc = run_cmd(argv, cwd=repo_root)
+        log_lines.append(f"exit_code={proc.returncode}")
+        if proc.stdout:
+            log_lines.append(proc.stdout.rstrip("\n"))
+        if proc.stderr:
+            log_lines.append("[stderr]")
+            log_lines.append(proc.stderr.rstrip("\n"))
+        if proc.returncode != 0:
+            exit_code = proc.returncode
+            break
+
+    report_text = "\n".join(log_lines) + "\n"
+    if args.evidence_dir:
+        evidence_dir = Path(args.evidence_dir).resolve()
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        out_path = evidence_dir / "quality-gate.log"
+        out_path.write_text(report_text, encoding="utf-8")
+        print(f"gate_log={out_path}")
+
+    if exit_code != 0:
+        print(report_text, file=sys.stderr)
+        sys.exit(exit_code)
+
+    print("gate=ok")
+
+
+def resolve_extension_path(repo_root: Path, raw: str) -> Path:
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = repo_root / candidate
+    resolved = candidate.resolve()
+    if not resolved.exists():
+        fail(f"extension path not found: {resolved}")
+    return resolved
+
+
+def cmd_start(args: argparse.Namespace) -> None:
+    if not SESSION_NAME_PATTERN.match(args.name):
+        fail(f"invalid --name: {args.name}")
+    if not args.ext:
+        fail("at least one --ext is required")
+
+    state_path = Path(args.state).resolve()
+    state = load_state(state_path)
+    run_id = str(state["run_id"])
+    repo_root = Path(state["repo_root"]).resolve()
+    work_dir = Path(state["work_dir"]).resolve()
+    agent_dir = Path(state["agent_dir"]).resolve()
+    sessions_dir = Path(state["sessions_dir"]).resolve()
+    home_dir = Path(state["home_dir"]).resolve()
+    nmem_api_url = str(state.get("nmem_api_url", ISOLATED_NMEM_API_URL))
+    socket_path = str(state["tmux_socket"])
+
+    if not is_same_or_within(Path(socket_path), work_dir):
+        fail(f"tmux_socket {socket_path} must live inside work_dir {work_dir}")
+
+    server_existed = tmux_server_running(socket_path)
+    if server_existed:
+        owned, reason = verify_tmux_ownership(socket_path, run_id, work_dir)
+        if not owned:
+            fail(reason)
+    if session_exists(socket_path, args.name):
+        fail(f"tmux session already exists on socket {socket_path}: {args.name}")
+
+    extensions = [str(resolve_extension_path(repo_root, item)) for item in args.ext]
+    skill_dirs: list[str] = []
+    for raw_skill in args.skill or []:
+        skill_path = Path(raw_skill)
+        if not skill_path.is_absolute():
+            skill_path = repo_root / skill_path
+        resolved_skill = skill_path.resolve()
+        if not resolved_skill.exists():
+            fail(f"skill path not found: {resolved_skill}")
+        skill_dirs.append(str(resolved_skill))
+
+    session_file: str | None = None
+    if args.session:
+        resolved_session = Path(args.session).resolve()
+        if not resolved_session.is_file():
+            fail(f"session file not found: {resolved_session}")
+        session_file = str(resolved_session)
+
+    pi_argv = [
+        "env",
+        "-u",
+        "NMEM_API_KEY",
+        f"HOME={home_dir}",
+        f"PI_CODING_AGENT_DIR={agent_dir}",
+        f"NMEM_API_URL={nmem_api_url}",
+        "pi",
+        "--agent-dir",
+        str(agent_dir),
+    ]
+    if session_file:
+        pi_argv.extend(["--session", session_file])
+    else:
+        pi_argv.extend(["--session-dir", str(sessions_dir)])
+
+    pi_argv.append("--approve" if args.approve else "--no-approve")
+    pi_argv.extend(
+        [
+            "--no-extensions",
+            "--no-skills",
+            "--no-mcp",
+            "--no-themes",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--offline",
+        ]
+    )
+    for skill_dir in skill_dirs:
+        pi_argv.extend(["--skill", skill_dir])
+    for ext_path in extensions:
+        pi_argv.extend(["-e", ext_path])
+
+    cwd = Path(args.cwd).resolve() if args.cwd else repo_root
+    start_proc = tmux_cmd(
+        socket_path,
+        "new-session",
+        "-d",
+        "-s",
+        args.name,
+        "-x",
+        str(args.cols),
+        "-y",
+        str(args.rows),
+        "-c",
+        str(cwd),
+        *pi_argv,
+    )
+    if start_proc.returncode != 0:
+        fail(f"tmux new-session failed: {start_proc.stderr.strip()}")
+
+    if not server_existed:
+        for env_key, env_val in (
+            ("PI_VERIFY_RUN_ID", run_id),
+            ("PI_VERIFY_WORK_DIR", str(work_dir)),
+        ):
+            set_proc = tmux_cmd(socket_path, "set-environment", "-g", env_key, env_val)
+            if set_proc.returncode != 0:
+                fail(
+                    f"failed to stamp tmux ownership {env_key}: {set_proc.stderr.strip()}"
+                )
+
+    pid_proc = tmux_cmd(socket_path, "list-panes", "-t", args.name, "-F", "#{pane_pid}")
+    if pid_proc.returncode != 0 or not pid_proc.stdout.strip().isdigit():
+        fail(f"failed to resolve pane_pid for {args.name}: {pid_proc.stderr.strip()}")
+    pane_pid = int(pid_proc.stdout.strip().splitlines()[0])
+
+    state["sessions"][args.name] = {
+        "pane_pid": pane_pid,
+        "extensions": extensions,
+        "skill_dirs": skill_dirs,
+        "session_file": session_file,
+        "cwd": str(cwd),
+        "started_at": utc_now(),
+    }
+    write_json_atomic(state_path, state)
+
+    deadline = time.monotonic() + args.timeout
+    last_screen = ""
+    while time.monotonic() < deadline:
+        if not session_exists(socket_path, args.name):
+            fail(f"session {args.name} exited before becoming ready\n{last_screen}")
+        last_screen = capture_pane(socket_path, args.name)
+        if args.ready_text in last_screen:
+            print(
+                json.dumps(
+                    {
+                        "status": "ready",
+                        "name": args.name,
+                        "tmux_socket": socket_path,
+                        "pane_pid": pane_pid,
+                        "agent_dir": str(agent_dir),
+                        "home_dir": str(home_dir),
+                        "nmem_api_url": nmem_api_url,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
+        time.sleep(0.2)
+
+    fail(
+        f"session {args.name} timed out after {args.timeout}s waiting for {args.ready_text!r}\n{last_screen}"
+    )
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    state_path = Path(args.state).resolve()
+    state = load_state(state_path)
+    run_id = str(state["run_id"])
+    repo_root = Path(state["repo_root"]).resolve()
+    work_dir = Path(state["work_dir"]).resolve()
+    agent_dir = Path(state["agent_dir"]).resolve()
+    sessions_dir = Path(state["sessions_dir"]).resolve()
+    home_dir = Path(state["home_dir"]).resolve()
+    nmem_api_url = str(state.get("nmem_api_url", ISOLATED_NMEM_API_URL))
+    evidence_dir = Path(state["evidence_dir"]).resolve()
+    socket_path = str(state["tmux_socket"])
+
+    checks: list[dict[str, Any]] = []
+    ok = True
+
+    def record(name: str, passed: bool, detail: str) -> None:
+        nonlocal ok
+        checks.append({"check": name, "ok": passed, "detail": detail})
+        if not passed:
+            ok = False
+
+    for tool, version_flag in (
+        ("pi", "--version"),
+        ("node", "-v"),
+        ("npm", "-v"),
+        ("tmux", "-V"),
+    ):
+        found = shutil.which(tool)
+        if not found:
+            record(f"bin:{tool}", False, "not found in PATH")
+            continue
+        ver = run_cmd([tool, version_flag])
+        ver_str = (
+            (ver.stdout or ver.stderr).strip().splitlines()[0]
+            if (ver.stdout or ver.stderr).strip()
+            else ""
+        )
+        record(f"bin:{tool}", ver.returncode == 0, f"{found} ({ver_str})")
+
+    head_proc = run_cmd(["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"])
+    has_deps = (repo_root / "package.json").is_file() and (
+        repo_root / "node_modules"
+    ).is_dir()
+    record(
+        "repo",
+        has_deps and head_proc.returncode == 0,
+        f"root={repo_root} head={head_proc.stdout.strip()} node_modules={has_deps}",
+    )
+
+    real_user_home = Path.home().resolve()
+    real_user_pi = (real_user_home / ".pi" / "agent").resolve()
+    agent_isolated = (
+        agent_dir.is_dir()
+        and sessions_dir.is_dir()
+        and home_dir.is_dir()
+        and agent_dir != real_user_pi
+        and home_dir != real_user_home
+        and is_same_or_within(agent_dir, work_dir)
+        and is_same_or_within(home_dir, work_dir)
+        and is_same_or_within(Path(socket_path), work_dir)
+        and not is_same_or_within(work_dir, repo_root)
+    )
+    record(
+        "isolation:paths",
+        agent_isolated,
+        f"agent_dir={agent_dir} home_dir={home_dir} socket={socket_path} nmem_api_url={nmem_api_url}",
+    )
+
+    evidence_safe = (
+        evidence_dir.is_dir()
+        and not is_same_or_within(evidence_dir, work_dir)
+        and not is_same_or_within(work_dir, evidence_dir)
+    )
+    record("isolation:evidence_dir", evidence_safe, f"evidence_dir={evidence_dir}")
+
+    owned, owner_detail = verify_tmux_ownership(socket_path, run_id, work_dir)
+    record("isolation:tmux_owner", owned, owner_detail)
+
+    target_names = [args.name] if args.name else list(state.get("sessions", {}).keys())
+    if not target_names:
+        record("sessions", False, "no active sessions recorded in state.json")
+    for name in target_names:
+        meta = state.get("sessions", {}).get(name)
+        if not isinstance(meta, dict):
+            record(f"session:{name}", False, "not recorded in state.json")
+            continue
+        alive_tmux = session_exists(socket_path, name)
+        recorded_pid = int(meta["pane_pid"])
+        alive_pid = pid_alive(recorded_pid)
+        live_pid_match = False
+        if alive_tmux:
+            live_pid_proc = tmux_cmd(
+                socket_path, "list-panes", "-t", name, "-F", "#{pane_pid}"
+            )
+            live_pid_text = (
+                live_pid_proc.stdout.strip().splitlines()[0]
+                if live_pid_proc.stdout.strip()
+                else ""
+            )
+            live_pid_match = live_pid_proc.returncode == 0 and live_pid_text == str(
+                recorded_pid
+            )
+
+        proc_env = read_proc_env(recorded_pid)
+        if proc_env is None:
+            env_match = False
+            env_detail = "proc_environ=unreadable"
+        else:
+            agent_ok = (
+                "PI_CODING_AGENT_DIR" in proc_env
+                and Path(proc_env["PI_CODING_AGENT_DIR"]).resolve() == agent_dir
+            )
+            home_ok = (
+                "HOME" in proc_env and Path(proc_env["HOME"]).resolve() == home_dir
+            )
+            nmem_url_ok = proc_env.get("NMEM_API_URL") == nmem_api_url
+            nmem_key_ok = not proc_env.get("NMEM_API_KEY")
+            env_match = agent_ok and home_ok and nmem_url_ok and nmem_key_ok
+            env_detail = (
+                f"agent_env={agent_ok} home_env={home_ok} "
+                f"nmem_url_env={nmem_url_ok} nmem_key_unset={nmem_key_ok}"
+            )
+
+        boot_errors: list[str] = []
+        if alive_tmux:
+            screen = capture_pane(socket_path, name)
+            for pattern in BOOT_ERROR_PATTERNS:
+                if pattern in screen:
+                    boot_errors.append(pattern)
+
+        session_ok = (
+            alive_tmux
+            and alive_pid
+            and live_pid_match
+            and env_match
+            and not boot_errors
+        )
+        detail = (
+            f"socket={socket_path} pid={recorded_pid} alive={alive_pid} "
+            f"tmux={alive_tmux} pid_match={live_pid_match} {env_detail} boot_errors={boot_errors}"
+        )
+        record(f"session:{name}", session_ok, detail)
+
+    report_json = json.dumps(
+        {"ok": ok, "run_id": run_id, "checks": checks},
+        indent=2,
+        ensure_ascii=False,
+    )
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report_json + "\n", encoding="utf-8")
+    print(report_json)
+    if not ok:
+        sys.exit(1)
+
+
+def append_action_record(record_path: Path, session_name: str, action: str) -> None:
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    with record_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"[{utc_now()}] session={session_name} {action}\n")
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    state = load_state(Path(args.state).resolve())
+    socket_path = str(state["tmux_socket"])
+    if not session_exists(socket_path, args.name):
+        fail(f"session not found on socket {socket_path}: {args.name}")
+
+    if args.text is not None:
+        proc = tmux_cmd(
+            socket_path, "send-keys", "-t", args.name, "-l", "--", args.text
+        )
+        if proc.returncode != 0:
+            fail(f"tmux send-keys -l failed: {proc.stderr.strip()}")
+        if args.enter:
+            enter_proc = tmux_cmd(socket_path, "send-keys", "-t", args.name, "Enter")
+            if enter_proc.returncode != 0:
+                fail(f"tmux send-keys Enter failed: {enter_proc.stderr.strip()}")
+        if args.record:
+            suffix = " +Enter" if args.enter else ""
+            append_action_record(
+                Path(args.record).resolve(), args.name, f"text={args.text!r}{suffix}"
+            )
+        return
+
+    if args.key is not None:
+        proc = tmux_cmd(socket_path, "send-keys", "-t", args.name, args.key)
+        if proc.returncode != 0:
+            fail(f"tmux send-keys key failed: {proc.stderr.strip()}")
+        if args.record:
+            append_action_record(
+                Path(args.record).resolve(), args.name, f"key={args.key!r}"
+            )
+        return
+
+    fail("either --text or --key is required")
+
+
+def cmd_wait(args: argparse.Namespace) -> None:
+    state = load_state(Path(args.state).resolve())
+    socket_path = str(state["tmux_socket"])
+    deadline = time.monotonic() + args.timeout
+
+    if args.exit:
+        while time.monotonic() < deadline:
+            if not session_exists(socket_path, args.name):
+                print(json.dumps({"matched": "exit", "name": args.name}))
+                return
+            time.sleep(0.15)
+        screen = (
+            capture_pane(socket_path, args.name)
+            if session_exists(socket_path, args.name)
+            else ""
+        )
+        fail(f"session {args.name} did not exit within {args.timeout}s\n{screen}")
+
+    compiled = re.compile(args.regex) if args.regex is not None else None
+    last_screen = ""
+    while time.monotonic() < deadline:
+        if not session_exists(socket_path, args.name):
+            fail(f"session {args.name} exited before match\n{last_screen}")
+        last_screen = capture_pane(socket_path, args.name)
+        if args.match is not None and args.match in last_screen:
+            print(
+                json.dumps(
+                    {"matched": args.match, "name": args.name}, ensure_ascii=False
+                )
+            )
+            return
+        if compiled is not None and compiled.search(last_screen):
+            print(
+                json.dumps(
+                    {"matched_regex": args.regex, "name": args.name}, ensure_ascii=False
+                )
+            )
+            return
+        time.sleep(0.15)
+
+    target = args.match if args.match is not None else args.regex
+    fail(
+        f"timeout after {args.timeout}s waiting for {target!r} in {args.name}\n{last_screen}"
+    )
+
+
+def cmd_capture(args: argparse.Namespace) -> None:
+    state = load_state(Path(args.state).resolve())
+    socket_path = str(state["tmux_socket"])
+    screen = capture_pane(socket_path, args.name)
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(screen, encoding="utf-8")
+        print(f"captured={out_path}")
+        return
+    sys.stdout.write(screen)
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    state_path = Path(args.state).resolve()
+    state = load_state(state_path)
+    run_id = str(state["run_id"])
+    work_dir = Path(state["work_dir"]).resolve()
+    agent_dir = Path(state["agent_dir"]).resolve()
+    socket_path = str(state["tmux_socket"])
+
+    if tmux_server_running(socket_path):
+        owned, reason = verify_tmux_ownership(socket_path, run_id, work_dir)
+        if not owned:
+            fail(reason)
+
+    if session_exists(socket_path, args.name):
+        kill_proc = tmux_cmd(socket_path, "kill-session", "-t", args.name)
+        if kill_proc.returncode != 0 and session_exists(socket_path, args.name):
+            fail(
+                f"tmux kill-session failed for {args.name}: {kill_proc.stderr.strip()}"
+            )
+
+    meta = state.get("sessions", {}).get(args.name)
+    if isinstance(meta, dict) and isinstance(meta.get("pane_pid"), int):
+        pid = meta["pane_pid"]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and (
+            session_exists(socket_path, args.name) or pid_alive(pid)
+        ):
+            time.sleep(0.1)
+        if session_exists(socket_path, args.name):
+            fail(f"tmux session {args.name} still exists after kill-session")
+        status = classify_live_pid(pid, agent_dir)
+        if status in ("owned", "unknown"):
+            fail(
+                f"recorded pane_pid {pid} for {args.name} could not be confirmed exited (status={status})"
+            )
+
+    state.get("sessions", {}).pop(args.name, None)
+    write_json_atomic(state_path, state)
+    print(json.dumps({"stopped": args.name, "tmux_socket": socket_path}))
+
+
+def cmd_cleanup(args: argparse.Namespace) -> None:
+    state_path = Path(args.state).resolve()
+    state = load_state(state_path)
+    run_id = str(state["run_id"])
+    repo_root = Path(state["repo_root"]).resolve()
+    work_dir = Path(state["work_dir"]).resolve()
+    agent_dir = Path(state["agent_dir"]).resolve()
+    evidence_dir = Path(state["evidence_dir"]).resolve()
+    socket_path = str(state["tmux_socket"])
+
+    validate_safe_work_dir(work_dir, repo_root, evidence_dir)
+    if not is_same_or_within(Path(socket_path), work_dir):
+        fail(f"tmux_socket {socket_path} must live inside work_dir {work_dir}")
+    if not evidence_dir.is_dir():
+        fail(f"evidence_dir missing before cleanup: {evidence_dir}")
+    unexpected = unexpected_work_entries(work_dir)
+    if unexpected:
+        fail(
+            f"refusing cleanup of work_dir {work_dir}; unexpected entries present (state preserved): {unexpected}"
+        )
+
+    killed_server = False
+    if tmux_server_running(socket_path):
+        owned, reason = verify_tmux_ownership(socket_path, run_id, work_dir)
+        if not owned:
+            fail(reason)
+        kill_proc = tmux_cmd(socket_path, "kill-server")
+        if kill_proc.returncode != 0 and tmux_server_running(socket_path):
+            fail(
+                f"tmux kill-server failed for {socket_path}: {kill_proc.stderr.strip()}"
+            )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and tmux_server_running(socket_path):
+            time.sleep(0.1)
+        if tmux_server_running(socket_path):
+            fail(f"tmux server {socket_path} still running after kill-server")
+        killed_server = True
+
+    unresolved_pids: list[str] = []
+    for name, meta in state.get("sessions", {}).items():
+        if not isinstance(meta, dict) or not isinstance(meta.get("pane_pid"), int):
+            continue
+        pid = meta["pane_pid"]
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and pid_alive(pid):
+            time.sleep(0.1)
+        status = classify_live_pid(pid, agent_dir)
+        if status == "owned":
+            try:
+                os.kill(pid, signal.SIGTERM)
+                time.sleep(0.3)
+            except OSError:
+                pass
+            status = classify_live_pid(pid, agent_dir)
+        if status in ("owned", "unknown"):
+            unresolved_pids.append(f"{name}:{pid}({status})")
+
+    if unresolved_pids:
+        fail(
+            f"failed to confirm termination of recorded pane pids (state preserved): {unresolved_pids}"
+        )
+
+    remove_owned_work_children(work_dir)
+    if work_dir.exists():
+        remaining = [p.name for p in work_dir.iterdir()]
+        if remaining:
+            fail(
+                f"refusing to delete non-empty work_dir {work_dir}; unexpected entries remain: {remaining}"
+            )
+        work_dir.rmdir()
+
+    if not evidence_dir.is_dir():
+        fail(f"evidence_dir missing after cleanup: {evidence_dir}")
+
+    preserved = sorted(
+        str(p.relative_to(evidence_dir)) for p in evidence_dir.rglob("*") if p.is_file()
+    )
+    summary = {
+        "cleaned_work_dir": str(work_dir),
+        "killed_tmux_socket": socket_path,
+        "tmux_server_was_running": killed_server,
+        "evidence_dir": str(evidence_dir),
+        "preserved_evidence_count": len(preserved),
+        "preserved_evidence_files": preserved,
+    }
+    report_json = json.dumps(summary, indent=2, ensure_ascii=False)
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report_json + "\n", encoding="utf-8")
+    print(report_json)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="verify-pi",
+        description="Isolated tmux harness for verifying pi-extensions with an empty agent-dir.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser(
+        "init", help="Create empty isolated agent/session/home dirs and state.json"
+    )
+    p_init.add_argument("--run-id", required=True)
+    p_init.add_argument("--work-dir", required=True)
+    p_init.add_argument("--evidence-dir", required=True)
+    p_init.add_argument("--repo-root")
+    p_init.add_argument("--seed-skills", action="store_true")
+    p_init.add_argument("--seed-session", action="store_true")
+    p_init.add_argument("--force", action="store_true")
+    p_init.set_defaults(func=cmd_init)
+
+    p_gate = sub.add_parser(
+        "gate", help="Run biome, tsc, vitest, and package files whitelist checks"
+    )
+    p_gate.add_argument("--repo-root")
+    p_gate.add_argument("--evidence-dir")
+    p_gate.set_defaults(func=cmd_gate)
+
+    p_start = sub.add_parser(
+        "start", help="Launch an isolated pi TUI session in the run's tmux server"
+    )
+    p_start.add_argument("--state", required=True)
+    p_start.add_argument("--name", required=True)
+    p_start.add_argument("--ext", action="append", required=True)
+    p_start.add_argument("--skill", action="append")
+    p_start.add_argument("--session")
+    p_start.add_argument("--cwd")
+    p_start.add_argument("--approve", action="store_true")
+    p_start.add_argument("--ready-text", default="ctrl+o more")
+    p_start.add_argument("--timeout", type=float, default=15.0)
+    p_start.add_argument("--cols", type=int, default=140)
+    p_start.add_argument("--rows", type=int, default=40)
+    p_start.set_defaults(func=cmd_start)
+
+    p_doctor = sub.add_parser("doctor", help="Read-only health and isolation check")
+    p_doctor.add_argument("--state", required=True)
+    p_doctor.add_argument("--name")
+    p_doctor.add_argument("--out")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_send = sub.add_parser(
+        "send", help="Send literal text or a tmux key to a running session"
+    )
+    p_send.add_argument("--state", required=True)
+    p_send.add_argument("--name", required=True)
+    send_group = p_send.add_mutually_exclusive_group(required=True)
+    send_group.add_argument("--text")
+    send_group.add_argument("--key")
+    p_send.add_argument("--enter", action="store_true")
+    p_send.add_argument("--record")
+    p_send.set_defaults(func=cmd_send)
+
+    p_wait = sub.add_parser(
+        "wait", help="Wait for screen text, regex match, or session exit"
+    )
+    p_wait.add_argument("--state", required=True)
+    p_wait.add_argument("--name", required=True)
+    wait_group = p_wait.add_mutually_exclusive_group(required=True)
+    wait_group.add_argument("--match")
+    wait_group.add_argument("--regex")
+    wait_group.add_argument("--exit", action="store_true")
+    p_wait.add_argument("--timeout", type=float, default=15.0)
+    p_wait.set_defaults(func=cmd_wait)
+
+    p_capture = sub.add_parser(
+        "capture", help="Capture visible TUI viewport to stdout or file"
+    )
+    p_capture.add_argument("--state", required=True)
+    p_capture.add_argument("--name", required=True)
+    p_capture.add_argument("--out")
+    p_capture.set_defaults(func=cmd_capture)
+
+    p_stop = sub.add_parser("stop", help="Stop one named tmux session in this run")
+    p_stop.add_argument("--state", required=True)
+    p_stop.add_argument("--name", required=True)
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_cleanup = sub.add_parser(
+        "cleanup",
+        help="Kill this run's tmux server and remove owned work_dir entries, preserving evidence",
+    )
+    p_cleanup.add_argument("--state", required=True)
+    p_cleanup.add_argument("--out")
+    p_cleanup.set_defaults(func=cmd_cleanup)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
