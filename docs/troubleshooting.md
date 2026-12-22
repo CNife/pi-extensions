@@ -4,86 +4,56 @@ AI 排查本仓库 bug 及本地测试扩展时的速查手册。
 
 ## 命令 → 代码
 
-```text
+```bash
 rg 'registerCommand\("命令名"' packages/ personal/ -t ts
 ```
 
-例：查 `/pna` 的实现 → `rg 'registerCommand\("pna"' packages/ personal/ -t ts`
-
-## 参数流转
-
-用户在 pi 中输入 `/pna "/mnt/c/foo.md"` 时：
-
-1. pi 解析命令行，把 `/mnt/c/foo.md`（含引号）作为 `args` 字符串传入 handler
-2. handler 中 `args` 值可能是 `"/mnt/c/foo.md"`（shell 引号未被剥离）
-3. 路径处理时需防御性 strip 首尾引号
-
----
+例：`/pna` → `rg 'registerCommand\("pna"' packages/ personal/ -t ts`。`registerCommand` 的 `args` 保留 shell 引号，路径处理需 strip 首尾引号（示例见 `.agents/skills/extension-e2e-test/REFERENCE.md`）。
 
 ## 扩展本地测试
 
 ### 隔离加载（推荐）
 
-开发阶段用 `--no-extensions -e` 精确控制只加载被测扩展，排除其他扩展干扰：
-
 ```bash
 pi --no-extensions --no-skills -e packages/<pkg>/extensions/<file>.ts --no-session
 ```
 
-| 参数 | 作用 |
-|------|------|
-| `--no-extensions`, `-ne` | 禁用所有已安装扩展的自动发现 |
-| `--no-skills`, `-ns` | 禁用技能加载（测试缓存扩展时不需要） |
-| `-e <path>` | 显式加载指定扩展文件（可多次使用） |
-| `--no-session` | 不保存会话（测试环境无需持久化） |
+flag 含义见 `pi --help`。`-e` 可重复；排除已装扩展避免双载。
 
 ### 全量加载（上线前验证）
 
-仓库根本身是一个 pi 包（根 `package.json` 的 `pi` manifest 暴露 `personal/`）。临时加载整个仓库验证 personal 扩展共载：
+仓库根是 pi 包，根 `package.json` 的 `pi` manifest 暴露 `personal/`：
 
 ```bash
 pi --no-extensions -e . --no-session
 ```
 
-`-e .` 按根 manifest 加载 `personal/` 下全部条目；`--no-extensions` 排除已装扩展避免双载。**不要**再用 `ln -sf … ~/.pi/agent/git/…` 软链技巧：该路径与 `pi install git:` 的克隆冲突，pi 更新时会 `reset --hard` 毁掉开发克隆。
+不要用 `ln -sf … ~/.pi/agent/git/…` 软链技巧：pi 更新 git 包会 `reset --hard`，会毁掉开发克隆未提交的工作。
 
 ### npm 包冲突处理
 
-如果扩展同时存在于 npm 安装路径和 extensions 目录（两个同名扩展都加载），会出现 footer / 状态冲突。
-解决方法：
+npm 安装版本与本地扩展同名加载会造成 footer/状态冲突。定位 npm 包内文件：
 
 ```bash
-# 找到 npm 包中对应文件
 find ~/.pi/agent/npm/node_modules -path "*<pkg-name>*" -name "*.ts"
-
-# 用符号链接替换为本地最新代码
-ln -sf $(pwd)/packages/<pkg>/extensions/<file>.ts \
-  ~/.pi/agent/npm/node_modules/@cnife/<pkg>/extensions/<file>.ts
 ```
 
-测试完成后**务必恢复**，否则后续 `pi update` 会覆盖符号链接。
+临时用符号链接指向本地文件测试，完成后务必恢复，否则 `pi update` 会覆盖符号链接。
 
 ### E2E 测试
 
-隔离加载扩展 + 发送消息 + 验证 footer 的一站式流程，直接用 `extension-e2e-test` 技能（基于 herdr）。
+隔离加载、发送消息与 footer 验证见 `extension-e2e-test` 技能；离线隔离验证与质量门见 `verify-pi-extensions` 技能。
 
 ### 配置文件测试
 
-扩展配置文件路径由 `PI_CODING_AGENT_DIR` 环境变量决定，默认为 `~/.pi/agent`。可在脚本中重定向以隔离测试：
+配置路径由 `PI_CODING_AGENT_DIR` 决定（默认 `~/.pi/agent`）：
 
 ```bash
 PI_CODING_AGENT_DIR=/tmp/test-pi pi -ne -e packages/<pkg>/extensions/<file>.ts
 ```
 
-验证：
-
-- 删除配置文件 → 重启自动创建默认值
-- 写入非法 JSON → footer 应显示错误提示
-- 修改配置项 → 重启后生效
+验证：删除配置自动创建默认值；非法 JSON 在 footer/日志报错；修改配置重启生效。
 
 ### 编译检查
 
-```bash
-cd pi-extensions
-npx tsc --noEmit packages/<pkg>/extensions/<file>.ts
-```
+`npm run check`。

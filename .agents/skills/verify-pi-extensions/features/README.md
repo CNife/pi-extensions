@@ -4,13 +4,7 @@
 
 ## 基线前置
 
-- 确认仓库根依赖就绪（存在 `node_modules`，缺失时运行 `npm ci`）。
-- 设 `VERIFY_PI="<repo>/.agents/skills/verify-pi-extensions/scripts/verify-pi"`，并确保 `pi`、`tmux`、`node`、`npm`、`python3` 在 `PATH` 中。
-- 设独立 `RUN_ID`、`WORK_DIR=/tmp/pi-extensions-verify-$RUN_ID` 与位于 `WORK_DIR` 之外的 `EVIDENCE_DIR=/tmp/pi-extensions-evidence-$RUN_ID`，并发运行不共享状态。
-- 运行 `"$VERIFY_PI" gate --repo-root "$REPO" --evidence-dir "$EVIDENCE_DIR"`，确认 `biome`、`tsc --noEmit`、`vitest` 与 `scripts/check-package-files.mjs` 全部退出码为 0。
-- 运行 `"$VERIFY_PI" init --run-id "$RUN_ID" --work-dir "$WORK_DIR" --evidence-dir "$EVIDENCE_DIR" --repo-root "$REPO" --seed-skills --seed-session`，从空 `agent/` 与 `sessions/` 目录冷启动。
-- 启动目标会话后运行 `"$VERIFY_PI" doctor --state "$WORK_DIR/state.json" --name <session> --out "$EVIDENCE_DIR/<feature>/doctor.json"`，要求全部检查项为 `true`。
-- 不驱动不是本次 `state.json` 记录启动的 `pi` 进程，绝不读写用户 `~/.pi/agent`。
+按 [SKILL.md](../SKILL.md) 的 Launch、Doctor 与 Cleanup 完成依赖检查（缺 `node_modules` 时 `npm ci`）、`verify-pi gate`、`init`（按配方选 `--seed-skills` / `--seed-session`）、启动后 `doctor` 体检及清理；绝不读写用户 `~/.pi/agent`，不驱动不是本次 `state.json` 记录的 `pi` 进程。
 
 ## 驱动约定
 
@@ -18,7 +12,6 @@
 - 优先用斜杠命令名、快捷键、通知文本、SettingsList 项名与 footer 文本等稳定句柄，不用屏幕坐标或 Tab 次数。
 - 命令按字面执行，不改写参数与引号；每次 `send` 传入 `--record "$EVIDENCE_DIR/<feature>/actions.log"`。
 - 需要跨重启验证持久化时，用 `verify-pi stop` 结束旧会话并在同一 `agent/` 目录下重新 `verify-pi start`。
-- 完成后运行 `verify-pi cleanup --state "$WORK_DIR/state.json" --out "$EVIDENCE_DIR/cleanup.json"` 拆掉本次运行的 tmux 服务器与 `WORK_DIR`，清理不移除 `EVIDENCE_DIR`。
 
 ## 取证与跳过上报
 

@@ -60,14 +60,7 @@ For stateful behavior (accumulation, baselines, resets):
 pi --no-extensions --no-skills -e <ext> -e ~/.pi/agent/extensions/herdr-agent-state.ts [options]
 ```
 
-| Flag | Purpose |
-|------|---------|
-| `--no-extensions` / `-ne` | Disable auto-discovered extensions (explicit `-e` still loads) |
-| `--no-skills` / `-ns` | Disable skill loading |
-| `-e <path>` | Load the named extension (repeatable) |
-| `--no-session` | Skip session persistence (ephemeral test) |
-| `--model <id>` | Start with a specific model (e.g. `opencode-go/deepseek-v4-flash`) |
-| `--thinking <level>` | `off|minimal|low|medium|high|xhigh|max` |
+常用选项 `--no-session`、`--model <id>`、`--thinking <level>`，含义见 `pi --help`。
 
 Pick a specific model when the test needs particular provider behavior (cache-write requires an anthropic-messages provider; no-cache behavior can use an openai-compatible provider like opencode-go).
 

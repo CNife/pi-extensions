@@ -1,71 +1,11 @@
 # Pi Extension Development
 
-## Package Structure
+产品包位于 `packages/<name>/`，每个包必须有 `package.json`、`README.md` 与含至少一个 `.ts` 的 `extensions/`；命名 `@cnife/pi-<name>`、`pi.extensions`、依赖与 lock 版本同步约束由 `scripts/check-repo-structure.mjs` 守卫。pi 扩展 API 以 `@earendil-works/pi-coding-agent` 类型定义为准。
 
-```text
-packages/<name>/
-├── package.json          # name: @cnife/pi-<name>
-├── README.md
-└── extensions/
-    └── <name>.ts         # Or index.ts
-```
+## 约定
 
-## Registration
-
-- **Extensions**: `"pi": {"extensions": ["./extensions"]}` in package.json
-- **Skills**: `"pi": {"skills": ["./skills"]}` — SKILL.md files
-
-## Default Export
-
-```typescript
-export default function (pi: ExtensionAPI) {
-  const config = loadConfig();
-  if (!config) {
-    pi.on("session_start", (_event, ctx) => {
-      ctx.ui.setStatus("key", ctx.ui.theme.fg("error", "msg"));
-    });
-    return;
-  }
-  pi.on("turn_end", async (event, ctx) => { ... });
-}
-```
-
-## API Reference
-
-| API | Purpose | Notes |
-|-----|---------|-------|
-| `pi.on(event, handler)` | Event registration | session_start, turn_end, message_end, input |
-| `pi.registerTool(tool)` | LLM-callable tool | defineTool() from @earendil-works/pi-ai |
-| `pi.registerCommand(name, opts)` | Slash command | /name, handler receives ExtensionCommandContext |
-| `pi.setSessionName(name)` / `getSessionName()` | Session title | Writes SessionInfoEntry to session JSONL |
-| `pi.appendEntry(type, data)` | Persistent metadata | CustomEntry, NOT visible to LLM |
-| `ctx.sessionManager.getBranch()` | Walk session tree | Root → leaf, all entry types |
-| `ctx.modelRegistry.find(provider, id)` | Resolve model | Returns Model<Api> or undefined |
-| `ctx.modelRegistry.hasConfiguredAuth(model)` | Check provider auth | Never read or inject credentials manually |
-| `ctx.modelRegistry.complete(model, context, opts)` | LLM completion | ModelRuntime-backed provider auth resolves stored/OAuth/runtime credentials; check stopReason |
-
-## Dependency Pattern
-
-```json
-{
-  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" }
-}
-```
-
-## Config Management
-
-```typescript
-const CONFIG_PATH = join(getAgentDir(), "cnife-<name>.json");
-```
-
-Three-level validation: file I/O → JSON parse → type check. Missing file auto-creates defaults. Failure → console.warn + fallback defaults.
-
-## Conventions
-
-- **Peer dependencies** only, not runtime dependencies - exceptions: `@cnife/pi-nmem` (spec #88) and `@cnife/pi-prune-context` (spec #138) pull in `@toon-format/toon` as a runtime dependency for TOON encoding; all other extensions remain peer-only
-- **Event-driven** over command-driven when possible
-- **Chinese commit messages**, no conventional commit prefixes
-- **Double quotes, 2-space indent** (Biome enforced)
-- **Version bumps**: 更新 `package.json` 版本号时，必须同时更新 `package-lock.json`（`npm install` 会自动同步）
-- **Local testing**: `pi -ne -ns -e packages/<pkg>/extensions/<file>.ts`
-- **Presentation cards** (`docs/presentation-cards/`): 独立宣传物料，不随插件实现改动同步更新；如需更新展示卡，单独决策
+- 配置放在 `join(getAgentDir(), "cnife-<name>.json")`；读取按文件 I/O → JSON 解析 → 类型校验三级处理，缺文件自动写入默认值，失败时 `console.warn` 并回退默认值。
+- 事件驱动优先于命令驱动。
+- 提交信息用简短中文，无 conventional commit 前缀。
+- 本地测试见 [docs/troubleshooting.md](../docs/troubleshooting.md)。
+- 展示卡（`docs/presentation-cards/`）是独立宣传物料，不随插件实现改动同步更新，更新需单独决策。

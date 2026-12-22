@@ -81,20 +81,7 @@ herdr workspace close "$WID"
 
 Terminates pi and everything in the workspace. `send-keys` rejects control characters (no `C-d`), so cleanup is always `workspace close`. **Done when** close returns `ok`.
 
-## Command reference
-
-| Task | Command |
-|------|---------|
-| Create workspace | `herdr workspace create --cwd <path> --label <name> --no-focus` → `.result.workspace.workspace_id`, `.result.root_pane.pane_id` |
-| Wait readiness | `herdr agent wait <pane> --until idle [--timeout MS]` |
-| Confirm detection | `herdr agent get <pane>` (must not be `unknown`) |
-| Send + wait | `herdr agent prompt <pane> "<text>" --wait [--timeout MS]` |
-| Slash command | `herdr pane run <pane> "/model <id>"`, then `agent wait --until idle` |
-| Read screen | `herdr pane read <pane> --source visible --lines <N>` (plain text) |
-| Output wait (fallback) | `herdr pane wait-output <pane> --match <text>` OR `--regex <pattern>` |
-| Close | `herdr workspace close <wid>` |
-
-`agent wait` states: `idle`/`working`/`blocked`/`done`/`unknown`; without `--until` it matches `idle`/`done`/`blocked`. These waits are indefinite without `--timeout` — always pass one. Exit code 0 = matched/settled, non-zero = timeout; there is no `matched` field to inspect.
+`agent wait` states: `idle`/`working`/`blocked`/`done`/`unknown`; without `--until` it matches `idle`/`done`/`blocked`. Waits without `--timeout` are indefinite — always pass one. Exit code 0 = matched/settled, non-zero = timeout; there is no `matched` field to inspect.
 
 ## Footer extraction
 
