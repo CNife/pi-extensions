@@ -29,3 +29,6 @@ jobs:
 
       - name: Test
         run: npm test
+
+      - name: Repo guards
+        run: node scripts/check-repo-structure.mjs && node scripts/check-package-files.mjs

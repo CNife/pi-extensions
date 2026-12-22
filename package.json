@@ -19,7 +19,7 @@
     ]
   },
   "scripts": {
-    "check": "biome check . && tsc --noEmit && vitest run",
+    "check": "biome check . && tsc --noEmit && vitest run && node scripts/check-repo-structure.mjs && node scripts/check-package-files.mjs",
     "check:fix": "biome check --write .",
     "format": "biome format --write .",
     "check:unsafe": "biome check --write --unsafe .",
@@ -37,6 +37,7 @@
     ],
     "**/package.json": [
       "bash -c 'npm install --package-lock-only && git add package-lock.json'",
+      "node scripts/check-repo-structure.mjs",
       "node scripts/check-package-files.mjs"
     ]
   },
