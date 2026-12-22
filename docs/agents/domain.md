@@ -1,51 +1,18 @@
 # Domain Docs
 
-How the engineering skills should consume this repo's domain documentation when exploring the codebase.
+工程技能探索代码库前读取本仓库领域文档的约定。
 
-## Before exploring, read these
+## 探索前读取
 
-- **`GLOSSARY.md`** at the repo root, or
-- **`GLOSSARY-MAP.md`** at the repo root if it exists — it points at one `GLOSSARY.md` per context. Read each one relevant to the topic.
-- **`docs/adr/`** — read ADRs that touch the area you're about to work in. In multi-context repos, also check `src/<context>/docs/adr/` for context-scoped decisions.
+- 根 `GLOSSARY.md`；若存在 `GLOSSARY-MAP.md`，按映射读取相关 context 的 `GLOSSARY.md`。
+- `docs/adr/` 中涉及当前区域的 ADR；多 context 仓库同时检查 `src/<context>/docs/adr/`。
 
-If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
+文件不存在时静默继续，不提示补建；`/domain-modeling` 会在术语或决策确定时按需创建。
 
-## File structure
+## 使用术语表词汇
 
-Single-context repo (most repos):
+输出（issue 标题、重构提案、假设、测试名）使用 `GLOSSARY.md` 定义的术语，不漂移到明确避免的同义词。概念缺失时，先判断是否自造了项目不用的语言；确有缺口则记为 `/domain-modeling` 输入。
 
-```text
-/
-├── GLOSSARY.md
-├── docs/adr/
-│   ├── 0001-event-sourced-orders.md
-│   └── 0002-postgres-for-write-model.md
-└── src/
-```
+## 指出 ADR 冲突
 
-Multi-context repo (presence of `GLOSSARY-MAP.md` at the root):
-
-```text
-/
-├── GLOSSARY-MAP.md
-├── docs/adr/                          ← system-wide decisions
-└── src/
-    ├── ordering/
-    │   ├── GLOSSARY.md
-    │   └── docs/adr/                  ← context-specific decisions
-    └── billing/
-        ├── GLOSSARY.md
-        └── docs/adr/
-```
-
-## Use the glossary's vocabulary
-
-When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `GLOSSARY.md`. Don't drift to synonyms the glossary explicitly avoids.
-
-If the concept you need isn't in the glossary yet, that's a signal — either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
-
-## Flag ADR conflicts
-
-If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
-
-> _Contradicts ADR-0007 (event-sourced orders) — but worth reopening because…_
+输出与既有 ADR 矛盾时显式指出并说明重新评估理由，不静默覆盖。

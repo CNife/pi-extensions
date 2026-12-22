@@ -105,7 +105,7 @@ pi install git:github.com/CNife/pi-extensions   # 不 pin ref，跟踪 main
 pi update --extensions                          # 各机拉新
 ```
 
-- **根 manifest**：`extensions: ["personal/*.ts", ...各包型条目的入口文件]`、`skills: ["personal/*/skills", "personal/skills/*"]`。`personal/*.ts` 收文件型条目；包型条目的入口**逐个显式列出**（2026-10-25 后不再用目录 glob，原因见下文「包型入口显式登记」）；`skills` 两条收 nmem-lite 技能与技能组。`packages/` 产品包不被根包暴露，无双加载。
+- **根 manifest**：只暴露 `personal/` 下资源；`personal/*.ts` 收文件型条目，包型条目的入口**逐个显式列出**（2026-10-25 后不再用目录 glob，原因见下文「包型入口显式登记」）；`skills` 收 nmem-lite 技能与技能组。`packages/` 产品包不被根包暴露，无双加载。
 - **依赖**：pi 装 git 包时只在克隆根跑一次 `npm install`，npm 只认根依赖与 workspaces；personal 不进 workspaces（分层不变）。`@juicesharp/rpiv-advisor` 是唯一真实运行时依赖，声明在根 `dependencies`，落在克隆根 `node_modules`；`advisor-adapter` 的 deep-import 沿目录向上解析到根 `node_modules`。`@earendil-works/*` 仍全走 peerDependencies。
 - **`personal/*/package.json` 保留**（本地 `pi -e personal/<pkg>` 隔离开发用），但其 `pi` manifest 在 git 包模式下不生效--git 包只有根 manifest 生效，无嵌套发现。
 - **不 pin ref**：仓库 public，https 免认证。freshness 由 `pi update --extensions` 保证（机制上限：push + update 才生效，接受延迟）。
@@ -122,6 +122,4 @@ pi update --extensions                          # 各机拉新
 
 决定：`extensions` 中包型条目改为**逐个显式列出入口文件**，不再用目录 glob。代价是新增包型条目要在根 manifest 加一行；收益是包内 helper 不会被动变成入口。包自身 `package.json` 的 `pi` manifest 仍可用目录（`thinking-fold` 的 `["./extensions"]`），那只影响本地 `pi -e personal/<pkg>`，包内没有 helper 时安全。
 
-### 本机迁移（地雷）
-
-`~/.pi/agent/git/github.com/CNife/pi-extensions` 旧的全量加载技巧是指向开发克隆的软链。pi 更新 git 包时会 `reset --hard` + clean 克隆；若顺软链操作会毁掉开发克隆未提交的工作。故 `pi install` 前**必须先删**该软链，并清掉 `~/.pi/agent/extensions/` 下所有指向 `personal/` 的软链（文件型 exit / stash-input / debug-request-body，包型 advisor-adapter / nmem-lite / thinking-fold）与 `~/.pi/agent/skills/` 下 nmem 技能软链，避免双加载。其他机器无旧软链，直接 install。
+旧软链迁移与清理步骤见 [`personal/README.md`](../../personal/README.md)。

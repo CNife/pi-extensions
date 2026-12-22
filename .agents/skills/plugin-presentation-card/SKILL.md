@@ -181,10 +181,7 @@ cp <kami-skill-dir>/assets/templates/one-pager.html <output-dir>/<card-name>.htm
 
 ## 模板选择
 
-目前只用 kami 的 `one-pager` 模板。未来如果出现其他场景：
-
-- 需要多页详细文档 → `long-doc` 模板
-- 需要 slides → `slides-weasy` 模板
+目前只用 kami 的 `one-pager` 模板。
 
 ---
 
