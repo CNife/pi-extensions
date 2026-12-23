@@ -7,7 +7,7 @@
 1. **产品包** `packages/nmem`（`@cnife/pi-nmem`）：自定义工具（`nmem_search` 等）、`/nmem-config`、Context Bundle 自动注入、插件配置文件。
 2. **personal 层** `personal/nmem-lite`：会话自动同步在扩展内自实现，召回/保存走官方 `nmem` CLI + 技能（当前为 `nmem-guide`）。
 
-两者曾血脉同源（`nowledge-mem-pi` → `pi-nmem` → `pi-nmem-lite`），但 nmem-lite 长期落后于 OMP 侧插件（`~/code/omp-extensions/plugins/nmem`）。本轮把它的同步语义对齐 OMP 侧已验证的行为，并显式记下宿主差异。问题在于：仓库里为什么有两套？各自负责什么？
+两者曾血脉同源（`nowledge-mem-pi` → `pi-nmem` → `pi-nmem-lite`），但 nmem-lite 长期落后于 OMP 侧插件（`~/workspace/omp-extensions/plugins/nmem`）。本轮把它的同步语义对齐 OMP 侧已验证的行为，并显式记下宿主差异。问题在于：仓库里为什么有两套？各自负责什么？
 
 ## 决定
 

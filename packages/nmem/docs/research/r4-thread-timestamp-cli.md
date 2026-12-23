@@ -183,7 +183,7 @@ nmem CLI 是 Rust 编译产物（`/home/cnife/.local/share/uv/tools/nmem-cli/bin
 
 ### Step 6: REST 文档
 
-来源：`/home/cnife/code/pi-extensions/packages/nmem/docs/research/r3-rest-api-docs.md`
+来源：`/home/cnife/workspace/pi-extensions/packages/nmem/docs/research/r3-rest-api-docs.md`
 
 - L105：search 返回 `last_activity`（未实测证实保精度）
 - L121：`GET /threads/{id}` thread node 含 `import_date`
